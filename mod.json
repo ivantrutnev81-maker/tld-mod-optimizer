@@ -1,0 +1,10 @@
+{
+  "id": "tld_frame",
+  "name": "TLD FrameTime",
+  "version": "2.0.0",
+  "min_game_version": "2026/12/25",
+  "entry_pck": "mod.pck",
+  "entry_script": "res://mods/tld_frame/boot.gd",
+  "dependencies": [],
+  "sha256": "f908c3e6368d133536d52d83ef5eb9a75ef3796afede76ca2b7338ff7af6aa6f"
+}
