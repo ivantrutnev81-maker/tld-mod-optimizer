@@ -1,7 +1,10 @@
 extends CanvasLayer
-## TLD FrameTime 2.1. Reversible render, tyre-marks, and idle-scan pacing tweaks.
-const VERSION := "2.1"
+## TLD FrameTime 3.1. Reversible overlay code optimization (5 streaming scripts),
+## tyre-marks toggle, render tweaks, and optional fallback pacing.
+const VERSION := "3.1"
 const CFG := "user://tld_frame/config.json"
+const HOOK_PATH := "res://mods/tld_frame/opt/deep_opt_hook.gd"
+const STANDALONE_PCK := "user://tld_frame/mod.pck"
 const DEFAULTS := {
 	"enabled": true,
 	"badge": false,
@@ -9,7 +12,8 @@ const DEFAULTS := {
 	"effects": false,
 	"lod": false,
 	"tyre_marks": true,
-	"pacing": true,
+	"deep_opt": true,
+	"pacing": false,
 }
 const SUN_DISTANCE := 60.0
 const CLOSE_DISTANCE := 40.0
@@ -19,9 +23,9 @@ const MOUNTAIN_INTERVAL := 2.0
 const SHADOW_TITLES := ["Штатно", "До 60 м", "До 40 м, один каскад", "Выкл."]
 const CHECK_PERIOD_US := 250000
 const PRESETS := [
-	{"name": "Баланс", "shadows": 2, "effects": false, "lod": false, "tyre_marks": true, "pacing": true},
-	{"name": "Экономный", "shadows": 2, "effects": true, "lod": true, "tyre_marks": true, "pacing": true},
-	{"name": "Максимум FPS", "shadows": 3, "effects": true, "lod": true, "tyre_marks": true, "pacing": true},
+	{"name": "Баланс", "shadows": 2, "effects": false, "lod": false, "tyre_marks": true, "deep_opt": true, "pacing": false},
+	{"name": "Экономный", "shadows": 2, "effects": true, "lod": true, "tyre_marks": true, "deep_opt": true, "pacing": false},
+	{"name": "Максимум FPS", "shadows": 3, "effects": true, "lod": true, "tyre_marks": true, "deep_opt": true, "pacing": false},
 ]
 
 var options := DEFAULTS.duplicate()
@@ -30,8 +34,11 @@ var ui: PanelContainer
 var badge: Label
 var status: Label
 var controls: Array[Button] = []
-var keys: Array[String] = ["enabled", "preset", "shadows", "effects", "lod", "tyre_marks", "pacing", "badge"]
-var captions := ["Оптимизация", "Профиль", "Солнечные тени", "SSAO и свечение", "Детали вдали", "Следы шин", "Пейсинг мира", "Счётчик FPS"]
+var keys: Array[String] = ["enabled", "preset", "deep_opt", "shadows", "effects", "lod", "tyre_marks", "pacing", "badge"]
+var captions := [
+	"Оптимизация", "Профиль", "Оптимизация мира", "Солнечные тени",
+	"SSAO и свечение", "Детали вдали", "Следы шин", "Пейсинг (резерв)", "Счётчик FPS",
+]
 var idx := 0
 var active := false
 var renderer := ""
@@ -55,11 +62,19 @@ var pending_write := false
 var supported := false
 var last_focus := true
 
+# Reversible world-streaming optimization state (5 subsystems via res://mods/tld_frame/opt/)
+var pck_loaded := false
+var hook_attached := false
+var deep_scripts_loaded := 0
+var from_library := false
+var deep_hook: GDScript = null
+var config_loaded := false
+
 # Reversible tyre-marks state (via official /root/Settings)
 var tyre_saved := false
 var tyre_orig := true
 
-# Reversible idle-scan pacing state (tld_billboards, tld_mountains, tld_cacti phase stagger)
+# Reversible fallback idle-scan pacing state (only used when deep_opt is inactive)
 var bb_node: Node
 var bb_prev_t := 0.0
 var mnt_nodes: Array = []
@@ -67,35 +82,75 @@ var mnt_prev_t: Array = []
 var cacti_nodes: Array = []
 var pacing_init := false
 
+func _load_config() -> void:
+	if config_loaded:
+		return
+	config_loaded = true
+	if not FileAccess.file_exists(CFG):
+		return
+	var parser := JSON.new()
+	var obj: Variant = parser.data if parser.parse(FileAccess.get_file_as_string(CFG)) == OK else null
+	if obj is Dictionary:
+		for k in options:
+			if not obj.has(k):
+				continue
+			var v: Variant = obj.get(k)
+			if k == "shadows":
+				if (v is float or v is int) and v >= 0 and v < SHADOW_TITLES.size() and v == int(v):
+					options[k] = int(v)
+			elif v is bool:
+				options[k] = v
+	else:
+		read_only = true
+
+func _init() -> void:
+	var e := Engine.get_version_info()
+	if int(e.major) != 4 or int(e.minor) != 8:
+		return
+	_load_config()
+	var sc: Script = get_script()
+	var sp: String = sc.resource_path if sc != null else ""
+	if sp.begins_with("res://mods/tld_frame/"):
+		# Mounted by TLD Library (or dev project): never load external user:// PCKs.
+		pck_loaded = ResourceLoader.exists(HOOK_PATH)
+	elif ResourceLoader.exists(HOOK_PATH):
+		pck_loaded = true
+	elif FileAccess.file_exists(STANDALONE_PCK):
+		# Standalone EXE install mounts pure res://mods/tld_frame/ pack without replacing game files.
+		pck_loaded = ProjectSettings.load_resource_pack(STANDALONE_PCK, false)
+
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	process_priority = 50
 	layer = 115
+	_load_config()
 	var e := Engine.get_version_info()
-	supported = e.major == 4 and e.minor == 8 and not is_instance_valid(get_node_or_null("/root/TldOpt"))
+	from_library = get_parent() != null and get_parent().name == &"TldLibrary"
+	var conflict_opt: bool = is_instance_valid(get_node_or_null("/root/TldOpt"))
+	var conflict_standalone: bool = from_library and is_instance_valid(get_node_or_null("/root/TldFrame"))
+	supported = int(e.major) == 4 and int(e.minor) == 8 and not conflict_opt and not conflict_standalone
 	renderer = RenderingServer.get_current_rendering_driver_name().to_upper()
 	net = get_node_or_null("/root/Net")
 	settings_node = get_node_or_null("/root/Settings")
-	if FileAccess.file_exists(CFG):
-		var parser := JSON.new()
-		var obj: Variant = parser.data if parser.parse(FileAccess.get_file_as_string(CFG)) == OK else null
-		if obj is Dictionary:
-			for k in options:
-				if not obj.has(k):
-					continue
-				var v: Variant = obj.get(k)
-				if k == "shadows":
-					if (v is float or v is int) and v >= 0 and v < SHADOW_TITLES.size() and v == int(v):
-						options[k] = int(v)
-				elif v is bool:
-					options[k] = v
-		else:
-			read_only = true
+	if supported and ResourceLoader.exists(HOOK_PATH):
+		deep_hook = load(HOOK_PATH) as GDScript
+		if deep_hook != null:
+			deep_scripts_loaded = int(deep_hook.call("attach", get_tree()))
+			hook_attached = deep_scripts_loaded == 5
+			pck_loaded = hook_attached
+	_sync_deep_opt()
 	_build()
 	_paint()
-	print("[TLD FrameTime] ", VERSION, " active=", supported, " renderer=", RenderingServer.get_current_rendering_method(), " driver=", renderer)
+	print("[TLD FrameTime] ", VERSION, " active=", supported, " library=", from_library, " scripts=", deep_scripts_loaded, "/5 hook=", hook_attached, " renderer=", RenderingServer.get_current_rendering_method(), " driver=", renderer)
 	get_tree().scene_changed.connect(_reset_scene)
 	_reset_scene()
+
+func _is_deep_opt_active() -> bool:
+	return supported and pck_loaded and hook_attached and deep_scripts_loaded == 5 and bool(options.enabled) and bool(options.deep_opt)
+
+func _sync_deep_opt() -> void:
+	if deep_hook != null:
+		deep_hook.set("enabled", _is_deep_opt_active())
 
 func _reset_scene() -> void:
 	_restore_all(false)
@@ -112,10 +167,13 @@ func _reset_scene() -> void:
 
 func _exit_tree() -> void:
 	_restore_all(true)
+	if deep_hook != null:
+		deep_hook.call("detach", get_tree())
 	if pending_write:
 		_store()
 
 func _restore_all(flush_settings: bool) -> void:
+	_sync_deep_opt()
 	_restore_graphics()
 	_restore_pacing()
 	_restore_tyre_marks(flush_settings)
@@ -129,6 +187,7 @@ func _store() -> void:
 	if read_only:
 		pending_write = false
 		return
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(CFG.get_base_dir()))
 	var tmp := CFG + ".tmp"
 	pending_write = false
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
@@ -152,7 +211,7 @@ func _find_pacing_nodes(scene: Node) -> void:
 	var maybe_bb := scene.get_node_or_null("Billboards")
 	if is_instance_valid(maybe_bb):
 		var bsc: Script = maybe_bb.get_script()
-		if bsc != null and bsc.resource_path.ends_with("/tld_billboards.gd"):
+		if bsc != null and (bsc.resource_path.ends_with("/tld_billboards.gd") or bsc.resource_path.ends_with("/tld_billboards_opt.gd")):
 			bb_node = maybe_bb
 	for ch in scene.get_children():
 		if not is_instance_valid(ch):
@@ -161,19 +220,21 @@ func _find_pacing_nodes(scene: Node) -> void:
 		if sc == null:
 			continue
 		var sp: String = sc.resource_path
-		if bb_node == null and sp.ends_with("/tld_billboards.gd"):
+		if bb_node == null and (sp.ends_with("/tld_billboards.gd") or sp.ends_with("/tld_billboards_opt.gd")):
 			bb_node = ch
-		elif sp.ends_with("/tld_mountains.gd"):
+		elif sp.ends_with("/tld_mountains.gd") or sp.ends_with("/tld_mountains_opt.gd"):
 			mnt_nodes.append(ch)
-		elif sp.ends_with("/tld_cacti.gd"):
+		elif sp.ends_with("/tld_cacti.gd") or sp.ends_with("/tld_cacti_opt.gd"):
 			cacti_nodes.append(ch)
 
 func _check_scene() -> void:
 	if not supported:
+		_sync_deep_opt()
 		return
-	if is_instance_valid(get_node_or_null("/root/TldOpt")):
+	if is_instance_valid(get_node_or_null("/root/TldOpt")) or (from_library and is_instance_valid(get_node_or_null("/root/TldFrame"))):
 		_reset_scene()
 		supported = false
+		_sync_deep_opt()
 		_paint()
 		return
 	if not is_instance_valid(settings_node):
@@ -195,6 +256,7 @@ func _check_scene() -> void:
 				sun = g.get("sun") as DirectionalLight3D
 		_find_pacing_nodes(scene)
 	online = is_instance_valid(net) and net.has_method("is_online") and bool(net.call("is_online"))
+	_sync_deep_opt()
 	if not options.enabled:
 		_restore_all(false)
 		return
@@ -203,7 +265,8 @@ func _check_scene() -> void:
 	elif tyre_saved:
 		_restore_tyre_marks(false)
 	_graphics_tick()
-	if options.pacing:
+	var want_pacing: bool = bool(options.pacing) and not _is_deep_opt_active()
+	if want_pacing:
 		if not pacing_init:
 			_init_pacing()
 	elif pacing_init:
@@ -258,7 +321,7 @@ func _init_pacing() -> void:
 	pacing_init = true
 
 func _pacing_tick() -> void:
-	if not active or not options.enabled or not options.pacing or not pacing_init:
+	if not active or not options.enabled or not options.pacing or not pacing_init or _is_deep_opt_active():
 		return
 	if is_instance_valid(bb_node) and "_t" in bb_node:
 		var cur_t: float = float(bb_node.get("_t"))
@@ -388,6 +451,12 @@ func snapshot() -> Dictionary:
 		"adjusted": saved.size(),
 		"tyre_saved": tyre_saved,
 		"pacing_init": pacing_init,
+		"pck_loaded": pck_loaded,
+		"hook_attached": hook_attached,
+		"deep_scripts": deep_scripts_loaded,
+		"from_library": from_library,
+		"swapped_types": (deep_hook.get("swapped_types") as Dictionary).duplicate() if deep_hook != null and deep_hook.get("swapped_types") is Dictionary else {},
+		"deep_opt_active": _is_deep_opt_active(),
 		"options": options.duplicate(),
 		"supported": supported,
 	}
@@ -395,7 +464,7 @@ func snapshot() -> Dictionary:
 func _build() -> void:
 	ui = PanelContainer.new()
 	ui.position = Vector2(18, 18)
-	ui.custom_minimum_size = Vector2(415, 0)
+	ui.custom_minimum_size = Vector2(445, 0)
 	var s := StyleBoxFlat.new()
 	s.bg_color = Color("111a20f5")
 	s.border_color = Color("516069")
@@ -444,7 +513,8 @@ func _refresh_telemetry() -> void:
 			state = "Меню"
 		var mode := "Вкл." if options.enabled else "Выкл."
 		var c := "  •  фон" if not last_focus else ""
-		status.text = "%s  •  %s  •  %s%s\n%.0f FPS     Кадр %.1f мс     P95 %.1f мс" % [state, renderer, mode, c, fps, 1000.0 / maxf(fps, 1.0) if fps > 0.0 else 0.0, p95]
+		var code_tag := "  •  код 5/5" if _is_deep_opt_active() else ""
+		status.text = "%s  •  %s  •  %s%s%s\n%.0f FPS     Кадр %.1f мс     P95 %.1f мс" % [state, renderer, mode, code_tag, c, fps, 1000.0 / maxf(fps, 1.0) if fps > 0.0 else 0.0, p95]
 		if read_only:
 			status.text += "\nНастройки действуют до выхода"
 	if badge.visible:
@@ -453,7 +523,7 @@ func _refresh_telemetry() -> void:
 func _preset_index() -> int:
 	for i in PRESETS.size():
 		var p: Dictionary = PRESETS[i]
-		if options.shadows == p.shadows and options.effects == p.effects and options.lod == p.lod and options.tyre_marks == p.tyre_marks and options.pacing == p.pacing:
+		if options.shadows == p.shadows and options.effects == p.effects and options.lod == p.lod and options.tyre_marks == p.tyre_marks and options.deep_opt == p.deep_opt and options.pacing == p.pacing:
 			return i
 	return -1
 
@@ -466,6 +536,13 @@ func _paint() -> void:
 			"preset":
 				var profile := _preset_index()
 				state = PRESETS[profile].name if profile >= 0 else "Вручную"
+			"deep_opt":
+				if not bool(v):
+					state = "Штатно"
+				elif hook_attached and deep_scripts_loaded == 5:
+					state = "Вкл. (5 скриптов)"
+				else:
+					state = "Недоступно (%d/5)" % deep_scripts_loaded
 			"shadows":
 				state = SHADOW_TITLES[int(v)]
 			"effects":
@@ -475,7 +552,10 @@ func _paint() -> void:
 			"tyre_marks":
 				state = "Выкл." if v else "Штатно"
 			"pacing":
-				state = "Вкл." if v else "Штатно"
+				if bool(v) and _is_deep_opt_active():
+					state = "Авто (встроено)"
+				else:
+					state = "Вкл." if v else "Штатно"
 		if (not options.enabled or not supported) and i > 0 and i < keys.size() - 1:
 			state = "Штатно"
 		if not supported and i == 0:
@@ -492,7 +572,7 @@ func _flip(i: int) -> void:
 	idx = i
 	if keys[i] == "preset":
 		var profile: Dictionary = PRESETS[(_preset_index() + 1) % PRESETS.size()]
-		for key in ["shadows", "effects", "lod", "tyre_marks", "pacing"]:
+		for key in ["shadows", "effects", "lod", "tyre_marks", "deep_opt", "pacing"]:
 			options[key] = profile[key]
 	elif keys[i] == "shadows":
 		options.shadows = (int(options.shadows) + 1) % SHADOW_TITLES.size()
